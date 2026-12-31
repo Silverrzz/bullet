@@ -7,7 +7,7 @@ use bullet_compiler::{
     ir::{IR, IRError, NodeId, TypeSystem},
     tensor::{
         DType, DValue, IRTrace, Size, TType,
-        operation::{CABinary, SparseMatmul, Unary},
+        operation::{CABinary, GatherRows, SparseMatmul, Unary},
     },
 };
 
@@ -15,9 +15,10 @@ use crate::{
     kernel::KernelSrc,
     pointwise::{
         operations::{MemIO, PType, PointwiseOp},
-        write::{code_str, tystr},
+        sparse::SparseMatmulBwdSorted,
+        write::{code_str, half_conversions, tystr},
     },
-    runtime::{DeviceProps, Dialect, Dim3},
+    runtime::{CUDA_WARP_SIZE, DeviceProps, Dialect, Dim3},
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -36,6 +37,10 @@ pub struct PointwiseIR {
     read_from: BTreeSet<NodeId>,
     written_to: BTreeSet<NodeId>,
     needs_zero: BTreeSet<NodeId>,
+    /// The kernel is laid out around this if present, alongside its `[weights, pairs, counts]`
+    sorted_bwd: Option<(SparseMatmulBwdSorted, [NodeId; 3])>,
+    /// Destinations of each `SumRows`
+    row_sums: Vec<NodeId>,
 }
 
 impl PointwiseIR {
@@ -54,6 +59,8 @@ impl PointwiseIR {
             read_from: BTreeSet::new(),
             written_to: BTreeSet::new(),
             needs_zero: BTreeSet::new(),
+            sorted_bwd: None,
+            row_sums: Vec::new(),
         })
     }
 
@@ -150,6 +157,27 @@ impl PointwiseIR {
     }
 
     pub fn atomic_add(&mut self, buf: NodeId, idx: NodeId, val: NodeId) -> Result<(), IRError> {
+        self.accumulate(buf, idx, val, PointwiseOp::AtomicAdd)
+    }
+
+    /// `idx` must be the same for all threads in a warp, and every thread in a warp
+    /// must be active, i.e. the number of threads launched must be a multiple of the
+    /// warp size
+    pub fn warp_sum_atomic_add(&mut self, buf: NodeId, idx: NodeId, val: NodeId) -> Result<(), IRError> {
+        if !self.size.is_multiple_of(CUDA_WARP_SIZE.into()) {
+            return Err("Warp sums require whole warps!".into());
+        }
+
+        self.accumulate(buf, idx, val, PointwiseOp::WarpSumAtomicAdd)
+    }
+
+    fn accumulate(
+        &mut self,
+        buf: NodeId,
+        idx: NodeId,
+        val: NodeId,
+        op: impl FnOnce(MemIO) -> PointwiseOp,
+    ) -> Result<(), IRError> {
         let PType::Pointer(buf_ty) = self.ir.node(buf)?.ty() else {
             return Err("Only buffers allowed as input here!".into());
         };
@@ -170,7 +198,7 @@ impl PointwiseIR {
 
         self.written_to.insert(buf);
         self.needs_zero.insert(buf);
-        self.ir.add_op([buf, idx, val], PointwiseOp::AtomicAdd(io)).map(|_| ())
+        self.ir.add_op([buf, idx, val], op(io)).map(|_| ())
     }
 
     pub fn broadcast(&mut self, node: NodeId, p2size: u8) -> Result<NodeId, IRError> {
@@ -185,6 +213,14 @@ impl PointwiseIR {
         let PType::Variable { ty, p2size } = self.ir.node(node)?.ty() else {
             return Err("Only variables allowed in unary ops!".into());
         };
+
+        if op.is_integer_half_cast(ty) {
+            return Err("Cannot cast between integer and half precision types!".into());
+        }
+
+        if op.dtype(ty).is_none() {
+            return Err("Unary op failed type check!".into());
+        }
 
         self.ir.add_op([node], PointwiseOp::Unary { ty, p2size, op }).map(|x| x[0])
     }
@@ -305,6 +341,83 @@ impl PointwiseIR {
         self.ir.add_op([weights, indices, self.tid, gradients], op).map(|_| ())
     }
 
+    /// `sorted` are the outputs of `SortSparseIndices`
+    pub fn sparse_matmul_bwd_sorted(
+        &mut self,
+        weights: NodeId,
+        sorted: [NodeId; 2],
+        gradients: &[NodeId],
+        bwd: SparseMatmulBwdSorted,
+    ) -> Result<(), IRError> {
+        if self.sorted_bwd.is_some() {
+            return Err("Kernels can only be laid out around one sparse backward!".into());
+        }
+
+        for (i, &gradient) in gradients.iter().enumerate() {
+            self.ir.add_op([gradient], PointwiseOp::Stage(i))?;
+        }
+
+        self.needs_zero.insert(weights);
+        self.written_to.insert(weights);
+        self.read_from.extend(sorted);
+        self.sorted_bwd = Some((bwd, [weights, sorted[0], sorted[1]]));
+        Ok(())
+    }
+
+    /// Accumulate `value` into `buf[row]`, only in kernels with a `SparseMatmulBwdSorted`
+    pub fn sum_rows(&mut self, buf: NodeId, value: NodeId) -> Result<(), IRError> {
+        self.ir.add_op([value], PointwiseOp::SumRows(self.row_sums.len()))?;
+        self.row_sums.push(buf);
+        self.needs_zero.insert(buf);
+        self.written_to.insert(buf);
+        Ok(())
+    }
+
+    pub fn gather_rows(
+        &mut self,
+        matrix: NodeId,
+        indices: NodeId,
+        p2size: u8,
+        gather: GatherRows,
+    ) -> Result<NodeId, IRError> {
+        let PType::Pointer(ty) = self.ir.node(matrix)?.ty() else {
+            return Err("Only pointer allowed!".into());
+        };
+
+        let PType::Pointer(DType::I32) = self.ir.node(indices)?.ty() else {
+            return Err("Only integer pointer allowed!".into());
+        };
+
+        let op = PointwiseOp::GatherRows { rows: gather.rows.get(), cols: gather.cols.get(), ty, p2size };
+
+        self.read_from.insert(matrix);
+        self.read_from.insert(indices);
+        self.ir.add_op([matrix, indices, self.tid], op).map(|x| x[0])
+    }
+
+    pub fn gather_rows_bwd(
+        &mut self,
+        matrix: NodeId,
+        indices: NodeId,
+        values: NodeId,
+        gather: GatherRows,
+    ) -> Result<(), IRError> {
+        let PType::Pointer(ty) = self.ir.node(matrix)?.ty() else {
+            return Err("Only pointer allowed!".into());
+        };
+
+        let PType::Pointer(DType::I32) = self.ir.node(indices)?.ty() else {
+            return Err("Only integer pointer allowed!".into());
+        };
+
+        let op = PointwiseOp::GatherRowsBwd { rows: gather.rows.get(), cols: gather.cols.get(), ty };
+
+        self.needs_zero.insert(matrix);
+        self.read_from.insert(indices);
+        self.written_to.insert(matrix);
+        self.ir.add_op([matrix, indices, self.tid, values], op).map(|_| ())
+    }
+
     pub fn eliminate_common_subexprs(&mut self) -> Result<(), IRTrace> {
         let mut seen: BTreeMap<Vec<NodeId>, Vec<(PointwiseOp, Vec<NodeId>)>> = BTreeMap::new();
 
@@ -339,7 +452,10 @@ impl PointwiseIR {
             let op = self.ir.op(op_id).unwrap();
 
             if !matches!(op.data(), PointwiseOp::Buffer { .. }) {
-                let mut src = code_str(*op.data(), self.size, props).unwrap();
+                let mut src = match op.data() {
+                    PointwiseOp::ThreadId if self.sorted_bwd.is_some() => "const int OUT1 = tid;".to_string(),
+                    &data => code_str(data, self.size, props).unwrap(),
+                };
 
                 for (i, &id) in op.inputs().iter().enumerate() {
                     src = src.replace(&format!("IN{}", i + 1), &name(id));
@@ -355,10 +471,26 @@ impl PointwiseIR {
             }
         }
 
+        if let Some((bwd, bufs)) = &self.sorted_bwd {
+            let sums = self.row_sums.iter().map(|&buf| name(buf)).collect::<Vec<_>>();
+            code = bwd.wrap_body(&code, bufs.map(name), &sums);
+        }
+
         let mut src = String::new();
+
+        let uses_half = self.ir.operations().any(|op| match *op.data() {
+            PointwiseOp::Unary { ty, op: Unary::Cast(cast), .. } => {
+                [ty, cast].iter().any(|t| matches!(t, DType::F16 | DType::Bf16))
+            }
+            _ => false,
+        });
 
         match props.dialect() {
             Dialect::CudaHip => {
+                if uses_half {
+                    writeln!(&mut src, "{}", half_conversions(props))?;
+                }
+
                 write!(&mut src, "extern \"C\" __global__ void {kernel_name}(")?;
 
                 for (i, &input) in self.bufs.iter().enumerate() {
@@ -371,6 +503,10 @@ impl PointwiseIR {
                 writeln!(&mut src, "#include <metal_stdlib>")?;
                 writeln!(&mut src, "using namespace metal;")?;
                 writeln!(&mut src)?;
+
+                if uses_half {
+                    writeln!(&mut src, "{}", half_conversions(props))?;
+                }
 
                 write!(&mut src, "kernel void {kernel_name}(")?;
 
@@ -408,6 +544,16 @@ impl PointwiseIR {
                     let bytes_per_thread = io.buf_ty.bytes() * 2usize.pow(u32::from(io.p2size));
                     cost += estcost(bytes_per_thread, io.p2size);
                 }
+                P::WarpSumAtomicAdd(io) => {
+                    cost += estcost(io.buf_ty.bytes(), 0).div_ceil(CUDA_WARP_SIZE);
+                }
+                P::GatherRows { ty, p2size, .. } => {
+                    let bytes_per_thread = ty.bytes() * 2usize.pow(u32::from(p2size));
+                    cost += estcost(DType::I32.bytes(), 0) + estcost(bytes_per_thread, p2size);
+                }
+                P::GatherRowsBwd { ty, .. } => {
+                    cost += estcost(DType::I32.bytes() + ty.bytes(), 0);
+                }
                 P::SpMM { nnz, ty, p2size, .. } => {
                     let bytes_per_thread = nnz * ty.bytes() * 2usize.pow(u32::from(p2size));
                     cost += estcost(bytes_per_thread, p2size);
@@ -415,7 +561,9 @@ impl PointwiseIR {
                 P::SpMMT { nnz, ty, .. } => {
                     cost += estcost(nnz * ty.bytes(), 0);
                 }
-                P::Unary { .. }
+                P::Stage(_)
+                | P::SumRows(_)
+                | P::Unary { .. }
                 | P::Binary { .. }
                 | P::Power { .. }
                 | P::ThreadId
@@ -462,21 +610,15 @@ impl PointwiseIR {
         }
 
         let source = self.source_code(&name, props).map_err(|e| IRError::from(format!("{e:?}")))?;
-        let total = self.size.get();
+        let (gdim, bdim) = match &self.sorted_bwd {
+            Some((bwd, _)) => bwd.dims(),
+            None => {
+                let blocks = self.size.get().div_ceil(256);
+                (Dim3 { x: blocks.try_into().unwrap(), y: 1, z: 1 }, 256)
+            }
+        };
 
-        unsafe {
-            Ok(KernelSrc::new(
-                inputs,
-                outputs,
-                name,
-                source,
-                arg_order,
-                requires_zero,
-                Dim3 { x: total.div_ceil(256).try_into().unwrap(), y: 1, z: 1 },
-                256,
-                0,
-            ))
-        }
+        unsafe { Ok(KernelSrc::new(inputs, outputs, name, source, arg_order, requires_zero, gdim, bdim, 0)) }
     }
 }
 

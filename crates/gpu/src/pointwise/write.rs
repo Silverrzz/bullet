@@ -5,13 +5,14 @@ use bullet_compiler::tensor::{
 
 use crate::{
     pointwise::operations::PointwiseOp,
-    runtime::{DeviceProps, Dialect},
+    runtime::{CUDA_WARP_SIZE, DeviceProps, Dialect},
 };
 
 pub fn tystr(dtype: DType) -> &'static str {
     match dtype {
         DType::F32 => "float",
         DType::I32 => "int",
+        DType::F16 | DType::Bf16 => "short",
     }
 }
 
@@ -25,6 +26,70 @@ fn literal(value: DValue, dialect: Dialect) -> String {
             Dialect::Msl => format!("as_type<float>({:#x}u)", x.to_bits()),
         },
         DValue::I32(x) => x.to_string(),
+        DValue::F16(x) => format!("short({:#x})", x.to_bits()),
+        DValue::Bf16(x) => format!("short({:#x})", x.to_bits()),
+    }
+}
+
+static F16_CONVERSIONS: &str = r#"
+__device__ float f16_to_f32(short h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+__device__ short f32_to_f16(float f) {
+    short h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+"#;
+
+static F16_CONVERSIONS_HIP: &str = r#"
+__device__ float f16_to_f32(short h) {
+    return (float)__builtin_bit_cast(_Float16, h);
+}
+__device__ short f32_to_f16(float f) {
+    return __builtin_bit_cast(short, (_Float16)f);
+}
+"#;
+
+static BF16_CONVERSIONS: &str = r#"
+__device__ float bf16_to_f32(short h) {
+    return __uint_as_float(((unsigned int)(unsigned short)h) << 16);
+}
+__device__ short f32_to_bf16(float f) {
+    unsigned int u = __float_as_uint(f);
+    if ((u & 0x7fffffff) > 0x7f800000) return (short)((u >> 16) | 0x40);
+    u += 0x7fff + ((u >> 16) & 1);
+    return (short)(u >> 16);
+}
+"#;
+
+static HALF_CONVERSIONS_MSL: &str = r#"
+inline float f16_to_f32(short h) {
+    return float(as_type<half>(h));
+}
+inline short f32_to_f16(float f) {
+    return as_type<short>(half(f));
+}
+inline float bf16_to_f32(short h) {
+    return as_type<float>(uint(ushort(h)) << 16);
+}
+inline short f32_to_bf16(float f) {
+    uint u = as_type<uint>(f);
+    if ((u & 0x7fffffff) > 0x7f800000) return short((u >> 16) | 0x40);
+    u += 0x7fff + ((u >> 16) & 1);
+    return short(u >> 16);
+}
+"#;
+
+/// Helpers for converting between `float` and the `short`
+/// bit representations of `f16` and `bf16`
+pub fn half_conversions(props: &DeviceProps) -> String {
+    match props.dialect() {
+        Dialect::CudaHip if props.is_rocm() => format!("{F16_CONVERSIONS_HIP}{BF16_CONVERSIONS}"),
+        Dialect::CudaHip => format!("{F16_CONVERSIONS}{BF16_CONVERSIONS}"),
+        Dialect::Msl => HALF_CONVERSIONS_MSL.to_string(),
     }
 }
 
@@ -44,6 +109,8 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
 
     match op {
         PointwiseOp::Buffer { .. } => None,
+        PointwiseOp::Stage(i) => Some(format!("stage[{i}][pos][lane] = IN1;")),
+        PointwiseOp::SumRows(i) => Some(format!("sum{i} += IN1;")),
         PointwiseOp::Div => Some("const int OUT1 = IN1 / IN2;".into()),
         PointwiseOp::Rem => Some("const int OUT1 = IN1 % IN2;".into()),
         PointwiseOp::Read(io) => {
@@ -100,6 +167,23 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
             } else {
                 None
             }
+        }
+        PointwiseOp::WarpSumAtomicAdd(io) => {
+            assert!(props.supports_warp_sum());
+            let ty = tystr(io.buf_ty);
+            let sum = match io.p2size {
+                0 => "IN3",
+                1 => "IN3.x + IN3.y",
+                2 => "(IN3.x + IN3.y) + (IN3.z + IN3.w)",
+                3.. => return None,
+            };
+            Some(format!(
+                "\
+                {ty} UNIQ1 = {sum};
+                for (int i = 1; i < {CUDA_WARP_SIZE}; i *= 2) UNIQ1 += __shfl_xor_sync(0xffffffff, UNIQ1, i);
+                if (threadIdx.x % {CUDA_WARP_SIZE} == 0) {}",
+                dialect.atomic_add("IN1 + IN2", "UNIQ1")
+            ))
         }
         PointwiseOp::Constant { value, p2size } => {
             let ty = tystr(value.dtype());
@@ -188,6 +272,7 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
             // input for everything but a cast; `opstr` still compares against
             // zero in the input type
             let out = tystr(if let Unary::Cast(cast) = op { cast } else { ty });
+            let dtype = ty;
             let ty = tystr(ty);
 
             let opstr = |x: &str| match op {
@@ -201,9 +286,17 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
                 _ => {
                     let mslidx = usize::from(dialect == Dialect::Msl);
                     let opstr: &str = match op {
-                        Unary::Cast(nty) => match nty {
-                            DType::F32 => "static_cast<float>",
-                            DType::I32 => "static_cast<int>",
+                        Unary::Cast(nty) => match (dtype, nty) {
+                            (DType::F16, DType::F32) => "f16_to_f32",
+                            (DType::Bf16, DType::F32) => "bf16_to_f32",
+                            (DType::F32, DType::F16) => "f32_to_f16",
+                            (DType::F32, DType::Bf16) => "f32_to_bf16",
+                            (DType::F32 | DType::I32, DType::F32) => "static_cast<float>",
+                            (DType::F32 | DType::I32, DType::I32) => "static_cast<int>",
+                            (x, y) if x == y => "",
+                            (x, y) => unreachable!(
+                                "Unsupported cast {x:?} -> {y:?} should be rejected by `PointwiseIR::unary`!"
+                            ),
                         },
                         Unary::Abs => "abs",
                         Unary::Sin => ["sinf", "sin"][mslidx],
@@ -331,6 +424,34 @@ pub fn code_str(op: PointwiseOp, size: Size, props: &DeviceProps) -> Option<Stri
                     }}",
             batch_index(rows),
             dialect.atomic_add(&format!("IN1 + j * {stride} + UNIQ2"), "IN4")
+        )),
+        PointwiseOp::GatherRows { rows, cols, ty, p2size } => {
+            let ty = tystr(ty);
+            let width = 2usize.checked_pow(p2size.into()).filter(|&width| width <= 4)?;
+            assert!(cols.is_multiple_of(width));
+
+            // each thread's elements are contiguous in the matrix
+            let (out, value, zero) = if width == 1 {
+                (ty.to_string(), "IN1[UNIQ2]".to_string(), "0".to_string())
+            } else {
+                let out = format!("{ty}{width}");
+                let value = format!("{}(IN1)[UNIQ2 / {width}]", dialect.reinterpret_cast(&out));
+                (out, value, dialect.make_vec(ty, width as u32, &vec!["0"; width].join(", ")))
+            };
+
+            Some(format!(
+                "\
+                const int UNIQ1 = IN2[IN3 / {threads}];
+                const int UNIQ2 = UNIQ1 * {cols} + (IN3 % {threads}) * {width};
+                const {out} OUT1 = UNIQ1 >= 0 && UNIQ1 < {rows} ? {value} : {zero};",
+                threads = cols / width,
+            ))
+        }
+        PointwiseOp::GatherRowsBwd { rows, cols, .. } => Some(format!(
+            "\
+            const int UNIQ1 = IN2[IN3 / {cols}];
+            if (UNIQ1 >= 0 && UNIQ1 < {rows}) {}",
+            dialect.atomic_add(&format!("IN1 + UNIQ1 * {cols} + IN3 % {cols}"), "IN4")
         )),
     }
 }

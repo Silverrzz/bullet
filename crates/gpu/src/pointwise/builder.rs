@@ -7,11 +7,11 @@ use bullet_compiler::{
     ir::{IRError, NodeId},
     tensor::{
         DType, DValue, Size, TType,
-        operation::{CABinary, SparseMatmul, Unary},
+        operation::{CABinary, GatherRows, SparseMatmul, Unary},
     },
 };
 
-use crate::pointwise::{PointwiseIR, operations::PType};
+use crate::pointwise::{PointwiseIR, operations::PType, sparse::SparseMatmulBwdSorted};
 
 pub trait CoercesToPointwiseNode<'a> {
     /// Coerce into a node that is valid as an operand alongside a node of type `ty`,
@@ -154,6 +154,28 @@ impl<'a> PointwiseBuf<'a> {
         self.builder.ir().atomic_add(self.node, idx, val.node).unwrap();
     }
 
+    /// Atomically accumulate the sum of `val` over a warp, and over each of its
+    /// `2^p2size` elements, into `idx` - the buffer is zeroed before the kernel is
+    /// launched. Only valid on CUDA, with `idx` the same for all threads in a warp.
+    pub fn warp_sum_atomic_add(self, idx: impl CoercesToPointwiseNode<'a>, val: PointwiseNode<'a>) {
+        let idx = self.index(idx);
+        self.builder.ir().warp_sum_atomic_add(self.node, idx, val.node).unwrap();
+    }
+
+    /// Apply `gather(self, indices)`, where `self` holds the matrix and `indices` the
+    /// row for each batch element, and this thread produces the chunk of the output
+    /// selected by its thread ID
+    pub fn gather_rows(self, indices: Self, gather: GatherRows, p2size: u8) -> PointwiseNode<'a> {
+        let node = self.builder.add(|ir| ir.gather_rows(self.node, indices.node, p2size, gather));
+        PointwiseNode { builder: self.builder, node }
+    }
+
+    /// Backwards pass of [`PointwiseBuf::gather_rows`], accumulating into `self` -
+    /// which is therefore zeroed before the kernel is launched
+    pub fn gather_rows_bwd(self, indices: Self, values: PointwiseNode<'a>, gather: GatherRows) {
+        self.builder.ir().gather_rows_bwd(self.node, indices.node, values.node, gather).unwrap();
+    }
+
     /// Apply `matmul(self, indices)`, where `self` holds the weights and `indices`
     /// the sparse input, and this thread produces the chunk of the output selected
     /// by its thread ID
@@ -166,6 +188,18 @@ impl<'a> PointwiseBuf<'a> {
     /// which is therefore zeroed before the kernel is launched
     pub fn sparse_matmul_bwd(self, indices: Self, gradients: PointwiseNode<'a>, matmul: SparseMatmul) {
         self.builder.ir().sparse_matmul_bwd(self.node, indices.node, gradients.node, matmul).unwrap();
+    }
+
+    /// Same as [`PointwiseBuf::sparse_matmul_bwd`] but for every term at once,
+    /// taking the outputs of `SortSparseIndices`
+    pub(super) fn sparse_matmul_bwd_sorted(
+        self,
+        sorted: [Self; 2],
+        gradients: &[PointwiseNode<'a>],
+        bwd: SparseMatmulBwdSorted,
+    ) {
+        let gradients = gradients.iter().map(|x| x.node).collect::<Vec<_>>();
+        self.builder.ir().sparse_matmul_bwd_sorted(self.node, sorted.map(|x| x.node), &gradients, bwd).unwrap();
     }
 }
 
@@ -479,5 +513,17 @@ mod tests {
         idxs.write(builder.tid(), idx.cast(DType::I32));
 
         builder.ir().eliminate_common_subexprs().unwrap();
+    }
+
+    #[test]
+    fn integer_half_casts_rejected() {
+        for half in [DType::F16, DType::Bf16] {
+            for (from, to) in [(DType::I32, half), (half, DType::I32)] {
+                let builder = PointwiseBuilder::new(4usize);
+                let buf = builder.new_buffer(TType::new(4, from));
+                let value = buf.read(builder.tid(), 0);
+                assert!(builder.ir().unary(value.node, Unary::Cast(to)).is_err());
+            }
+        }
     }
 }

@@ -247,7 +247,9 @@ impl<'a> ModelNode<'a> {
         let ty = self.ty();
         let value = match value.into() {
             DValue::F32(val) => TValue::F32(vec![val; ty.single_size()]),
+            DValue::F16(val) => TValue::F16(vec![val; ty.single_size()]),
             DValue::I32(val) => TValue::I32(vec![val; ty.single_size()]),
+            DValue::Bf16(val) => TValue::Bf16(vec![val; ty.single_size()]),
         };
         let node = self.builder.add_op([], Constant::new(value, ty.rows, ty.cols));
         let scalar = ModelNode { node, ..self };
@@ -431,10 +433,17 @@ impl<'a> ModelNode<'a> {
         Self { node: self.builder.add_op([self], op), ..self }
     }
 
-    /// Apply `round/truncate(value * self) / value`, but on the backwards pass
-    /// the gradient is propagated as if this was a no-op
-    pub fn faux_quantise(self, value: f32, round: bool) -> Self {
-        let op = FauxQuantise(self.ty(), value.into(), round);
+    /// Apply `round/truncate((self * scale)) / scale`, but on the backwards pass
+    /// the gradient is propagated as if this was a no-op.
+    pub fn faux_quantise(self, scale: f32, round: bool) -> Self {
+        let Layout::Dense(dtype) = self.ty().layout else { panic!("Node is not dense!") };
+        self.faux_quantise_about(scale, DValue::zero(dtype), round)
+    }
+
+    /// Apply `round/truncate(((self - zero_point) * scale)) / scale + zero_point`,
+    /// but on the backwards pass the gradient is propagated as if this was a no-op.
+    pub fn faux_quantise_about(self, scale: f32, zero_point: DValue, round: bool) -> Self {
+        let op = FauxQuantise::new(self.ty(), scale.into(), zero_point, round);
         Self { node: self.builder.add_op([self], op), ..self }
     }
 
